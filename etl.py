@@ -208,6 +208,8 @@ FG_SPEC = {
     "daily": (["1_Day_Consump", "1_Day_Consumption"], None, "num"),
     "safety": (["Safety_Factor"], None, "num"),
     "lead_time": (["Lead_Time"], None, "num"),
+    "cost_box": (["COST_PRICE1", "Cost Price", "COST_PRICE"], None, "num"),
+    "weight_pc": (["Weight per Piece"], None, "num"),
 }
 
 RAW_NAMES = {
@@ -287,8 +289,11 @@ def _unknown_to_nan(s: pd.Series) -> pd.Series:
     return s.replace({"Unknown": np.nan})
 
 
-def build(raw: dict[str, pd.DataFrame], cp_per_unit: bool = True) -> dict:
+def build(raw: dict[str, pd.DataFrame], cp_basis: str = "unit") -> dict:
+    """cp_basis: "unit" = col V is cost per piece, "line" = total cost of the line, "box" = cost per outer box."""
     report: list[dict] = []
+    fg_pre, _ = standardize(raw["finished_goods"], FG_SPEC, "Finished_Goods")
+    pcs_of = fg_pre.dropna(subset=["code"]).drop_duplicates("code").set_index("code")["pcs_box"]
 
     # ---------------- Order_List (line level) ----------------
     o, r = standardize(raw["order_list"], ORDER_SPEC, "Order_List", dayfirst=False)
@@ -304,10 +309,12 @@ def build(raw: dict[str, pd.DataFrame], cp_per_unit: bool = True) -> dict:
     o["order_value"] = o["gross_value"] * (1 - o["disc"] / 100)
     o["net_rate"] = o["item_price"] * (1 - o["disc"] / 100)
     o["dispatch_value"] = o["dispatch_qty"] * o["net_rate"]
-    if cp_per_unit:
-        o["cp_unit"] = o["cp"]
-    else:  # column V holds the total cost of the line
+    if cp_basis == "line":  # column V holds the total cost of the line
         o["cp_unit"] = o["cp"] / o["order_qty"].replace(0, np.nan)
+    elif cp_basis == "box":  # column V holds cost per outer box -> divide by PCS/Outer_Box
+        o["cp_unit"] = o["cp"] / o["item_code"].map(pcs_of).where(lambda x: x > 0)
+    else:
+        o["cp_unit"] = o["cp"]
     o["has_cp"] = o["cp_unit"].notna()
     o["rev_cp_ordered"] = np.where(o["has_cp"], o["order_value"], 0.0)
     o["rev_cp_dispatched"] = np.where(o["has_cp"], o["dispatch_value"], 0.0)
@@ -535,7 +542,8 @@ def inventory_view(fg: pd.DataFrame, lines: pd.DataFrame, asof: pd.Timestamp, ta
     f = fg.copy()
     pend = lines.groupby("item_code").agg(pending_qty=("pending_qty", "sum"), ordered_qty=("order_qty", "sum"))
     cutoff = asof - pd.Timedelta(days=window)
-    recent = lines[(lines["po_date"] >= cutoff) & (lines["po_date"] <= asof)].groupby("item_code")["dispatch_qty"].sum().rename("dispatched_recent")
+    when = lines["dispatch_ts"].fillna(lines["po_date"]) if "dispatch_ts" in lines else lines["po_date"]
+    recent = lines[(when >= cutoff) & (when <= asof)].groupby("item_code")["dispatch_qty"].sum().rename("dispatched_recent")
     f = f.merge(pend, left_on="code", right_index=True, how="left").merge(recent, left_on="code", right_index=True, how="left")
     for k in ["pending_qty", "ordered_qty", "dispatched_recent"]:
         f[k] = f[k].fillna(0.0)
@@ -545,8 +553,8 @@ def inventory_view(fg: pd.DataFrame, lines: pd.DataFrame, asof: pd.Timestamp, ta
     f["free_stock"] = f["stock"] - f["pending_qty"]
     f["shortage_vs_pending"] = (f["pending_qty"] - f["stock"]).clip(lower=0)
     f["status"] = np.select(
-        [f["stock"] <= 0, f["stock"] < f["msl"], f["stock"] > f["msl"] * 3],
-        ["Out / negative", "Below MSL", "Overstock (>3x MSL)"],
+        [f["stock"] <= 0, f["msl"].fillna(0) <= 0, f["stock"] < f["msl"], f["stock"] > f["msl"] * 3],
+        ["Out / negative", "No MSL set", "Below MSL", "Overstock (>3x MSL)"],
         default="OK",
     )
     f["target_stock"] = f["msl"].fillna(0) * target_mult
