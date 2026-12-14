@@ -120,11 +120,16 @@ def from_uploads(files) -> dict:
             frames = {name.rsplit(".", 1)[0]: pd.read_csv(f, dtype=str)}
         else:
             frames = pd.read_excel(f, sheet_name=None, dtype=str)
-        for sheet, df in frames.items():
-            for key, label in etl.RAW_NAMES.items():
-                if etl._norm(sheet) == etl._norm(label) or etl._norm(label) in etl._norm(sheet):
-                    df.columns = etl.dedupe_columns(df.columns)
-                    raw[key] = df
+        for exact in (True, False):  # exact sheet name wins; "Copy of ..." / "..._old" tabs never override it
+            for sheet, df in frames.items():
+                ns = etl._norm(sheet)
+                if not exact and (ns.startswith("copyof") or "old" in ns or "backup" in ns):
+                    continue
+                for key, label in etl.RAW_NAMES.items():
+                    nl = etl._norm(label)
+                    if key not in raw and (ns == nl if exact else nl in ns):
+                        df.columns = etl.dedupe_columns(df.columns)
+                        raw[key] = df
     return raw
 
 
@@ -134,8 +139,8 @@ def load_demo() -> dict:
 
 
 @st.cache_data(show_spinner="Building reports ...")
-def build_cached(raw: dict, cp_per_unit: bool) -> dict:
-    return etl.build(raw, cp_per_unit)
+def build_cached(raw: dict, cp_basis: str) -> dict:
+    return etl.build(raw, cp_basis)
 
 
 # ------------------------------------------------------------------ sidebar: source
@@ -172,11 +177,12 @@ else:
     st.sidebar.warning("Showing synthetic demo data")
 
 st.sidebar.markdown("---")
-cp_basis = st.sidebar.radio("Order_List column V (CP / CV) is", ["Cost per unit", "Total cost of the line"], index=0,
-                            help="Gross profit = net sales value - cost. Choose how column V should be read.")
+CP_OPTS = {"Cost per piece": "unit", "Cost per outer box": "box", "Total cost of the line": "line"}
+cp_basis = st.sidebar.radio("Order_List column V (CP / CV) is", list(CP_OPTS), index=0,
+                            help="Gross profit = net sales value - cost. In Finished_Goods, COST_PRICE1 is about 25% of Outer Box Price, i.e. a per-box cost: if column V is looked up from it, choose \"Cost per outer box\".")
 asof = pd.Timestamp(st.sidebar.date_input("As-of date", value=pd.Timestamp.today().normalize()))
 
-D = build_cached(raw, cp_basis == "Cost per unit")
+D = build_cached(raw, CP_OPTS[cp_basis])
 L_all, PO_all = D["lines"], D["po"]
 
 # ------------------------------------------------------------------ sidebar: filters
@@ -207,6 +213,9 @@ for col, sel in [("brand", f_brand), ("state", f_state), ("zone", f_zone), ("sal
     if sel:
         PO = PO[PO[col].isin(sel)]
 L = L_all[L_all["po_no"].isin(PO["po_no"])]
+PO = PO.copy()
+PO["overdue_open"] = PO["dispatch_date"].isna() & (PO["planned_dispatch"].dt.normalize() < asof)
+PO.loc[PO["overdue_open"], "on_time"] = 0.0  # past planned date and still not dispatched = late
 if PO.empty:
     st.warning("No orders match the filters.")
     st.stop()
@@ -298,9 +307,9 @@ with tabs[1]:
     with b:
         first = PO_all.groupby("party")["po_date"].min()
         t = PO.copy()
-        t["kind"] = np.where(t["party"].map(first) >= d0, "New client", "Repeat client")
+        t["kind"] = np.where(t["po_date"] <= t["party"].map(first), "New client (first PO)", "Repeat client")
         nr = t.groupby(["po_month", "kind"], as_index=False)["order_value"].sum()
-        fig = px.bar(nr, x="po_month", y="order_value", color="kind", title="New vs repeat clients (by first PO in data)",
+        fig = px.bar(nr, x="po_month", y="order_value", color="kind", title="New vs repeat orders (first PO of a client = new)",
                      color_discrete_sequence=[AMBER, BLUE])
         show(fig)
     a, b = st.columns(2)
@@ -475,6 +484,7 @@ with tabs[7]:
     mult = c1.slider("Reorder target = MSL ×", 1.0, 5.0, 2.0, 0.5, help="Target free stock (stock − pending orders) for the reorder suggestion")
     win = c2.slider("Velocity window (days)", 30, 365, 90, 30)
     inv = etl.inventory_view(D["fg"], L_all, asof, mult, win)
+    st.session_state["inv_params"] = (mult, win)
     c = st.columns(5)
     c[0].metric("SKUs", num(len(inv)))
     c[1].metric("Out / negative", num((inv["status"] == "Out / negative").sum()))
@@ -486,7 +496,7 @@ with tabs[7]:
         sc = inv["status"].value_counts().reset_index()
         sc.columns = ["status", "SKUs"]
         show(px.bar(sc, x="status", y="SKUs", color="status", title="SKU stock status", color_discrete_map={
-            "Out / negative": RED, "Below MSL": AMBER, "OK": TEAL, "Overstock (>3x MSL)": PURPLE}).update_layout(showlegend=False))
+            "Out / negative": RED, "Below MSL": AMBER, "OK": TEAL, "Overstock (>3x MSL)": PURPLE, "No MSL set": GREY}).update_layout(showlegend=False))
     with b:
         cc = inv.groupby("category").agg(stock_value=("stock_value_mrp", "sum")).reset_index()
         barh(cc, "stock_value", "category", "Stock value at MRP by category", 10, TEAL)
@@ -509,7 +519,7 @@ with tabs[7]:
             "days_cover", "target_stock", "reorder_qty", "status"]
     table(ro[cols].sort_values("reorder_qty", ascending=False), 360)
     download(ro[cols], "reorder_suggestions", "dl_reorder")
-    st.caption("MSL in the sheet = 1_Day_Consump × Lead_Time × Safety_Factor. Free stock = Current_Stock − pending order qty.")
+    st.caption("MSL in the sheet = 1_Day_Consumption × Lead_Time × Safety_Factor. \"No MSL set\" = MSL is 0/blank, so the item has no reorder target. Free stock = Current_Stock − pending order qty.")
 
 # ====================================================================== 9 GROSS PROFIT
 with tabs[8]:
@@ -522,7 +532,7 @@ with tabs[8]:
     c[2].metric("Gross profit", inr(G))
     c[3].metric("GP %", pct(safe_div(G, R) * 100))
     c[4].metric("Lines without CP", num((~L["has_cp"]).sum()), "excluded", delta_color="off")
-    st.caption("Net sales value = qty × item price × (1 − Disc%). Gross profit = net sales value − qty × cost price (Order_List col V). Lines without cost are excluded from both sides.")
+    st.caption("Net sales value = qty × item price × (1 − Disc%). Gross profit = net sales value − qty × cost per piece (Order_List col V, read as chosen in the sidebar). Lines without cost are excluded from both sides.")
 
     mm = L.groupby("po_month").agg(rev=(rv, "sum"), gp=(gcol, "sum")).reset_index()
     mm["gp_pct"] = mm["gp"] / mm["rev"].replace(0, np.nan) * 100
@@ -632,14 +642,15 @@ with tabs[11]:
         with pd.ExcelWriter(bio, engine="openpyxl") as xw:
             PO.drop(columns=["party_key"], errors="ignore").to_excel(xw, "PO_level", index=False)
             L.to_excel(xw, "Order_lines", index=False)
-            etl.inventory_view(D["fg"], L_all, asof).to_excel(xw, "Inventory", index=False)
+            etl.inventory_view(D["fg"], L_all, asof, *st.session_state.get("inv_params", (2.0, 90))).to_excel(xw, "Inventory", index=False)
             for k, v in D["dq"].items():
                 if len(v):
                     v.to_excel(xw, k[:28].replace("/", "-").replace(">", "gt"), index=False)
         return bio.getvalue()
 
-    st.download_button("⬇ Download all reports (Excel)", to_excel(), "order_to_cash_reports.xlsx",
-                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    if st.button("Prepare Excel export"):  # built on demand, not on every click anywhere in the app
+        st.download_button("⬇ Download all reports (Excel)", to_excel(), "order_to_cash_reports.xlsx",
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     pick = st.selectbox("Preview table", ["PO level (joined)", "Order lines", "Sales_Data (clean)", "FR1 (clean)", "Client_Master (clean)", "Finished_Goods (clean)"])
     frame = {"PO level (joined)": PO, "Order lines": L, "Sales_Data (clean)": D["sales"], "FR1 (clean)": D["fr1"],
              "Client_Master (clean)": D["clients"], "Finished_Goods (clean)": D["fg"]}[pick]
