@@ -179,7 +179,7 @@ else:
 st.sidebar.markdown("---")
 CP_OPTS = {"Cost per piece": "unit", "Cost per outer box": "box", "Total cost of the line": "line"}
 cp_basis = st.sidebar.radio("Order_List column V (CP / CV) is", list(CP_OPTS), index=0,
-                            help="Gross profit = net sales value - cost. In Finished_Goods, COST_PRICE1 is about 25% of Outer Box Price, i.e. a per-box cost: if column V is looked up from it, choose \"Cost per outer box\".")
+                            help="Gross profit = net sales value - cost. Column V holds cost per piece (confirmed).")
 asof = pd.Timestamp(st.sidebar.date_input("As-of date", value=pd.Timestamp.today().normalize()))
 
 D = build_cached(raw, CP_OPTS[cp_basis])
