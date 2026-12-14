@@ -13,7 +13,6 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-import demo_data
 import etl
 
 st.set_page_config(page_title="Order-to-Cash Dashboard", page_icon="📊", layout="wide")
@@ -112,32 +111,6 @@ def load_gsheets(sa_info: dict, sheets: dict, tabs: dict) -> dict:
     return raw
 
 
-def from_uploads(files) -> dict:
-    raw = {}
-    for f in files:
-        name = f.name.lower()
-        if name.endswith(".csv"):
-            frames = {name.rsplit(".", 1)[0]: pd.read_csv(f, dtype=str)}
-        else:
-            frames = pd.read_excel(f, sheet_name=None, dtype=str)
-        for exact in (True, False):  # exact sheet name wins; "Copy of ..." / "..._old" tabs never override it
-            for sheet, df in frames.items():
-                ns = etl._norm(sheet)
-                if not exact and (ns.startswith("copyof") or "old" in ns or "backup" in ns):
-                    continue
-                for key, label in etl.RAW_NAMES.items():
-                    nl = etl._norm(label)
-                    if key not in raw and (ns == nl if exact else nl in ns):
-                        df.columns = etl.dedupe_columns(df.columns)
-                        raw[key] = df
-    return raw
-
-
-@st.cache_data(show_spinner="Preparing demo data ...")
-def load_demo() -> dict:
-    return demo_data.make_demo()
-
-
 @st.cache_data(show_spinner="Building reports ...")
 def build_cached(raw: dict, cp_basis: str) -> dict:
     return etl.build(raw, cp_basis)
@@ -145,44 +118,28 @@ def build_cached(raw: dict, cp_basis: str) -> dict:
 
 # ------------------------------------------------------------------ sidebar: source
 st.sidebar.title("📊 Order-to-Cash")
+st.sidebar.caption("Data source: Google Sheets")
 try:
     has_secrets = "gcp_service_account" in st.secrets and "sheets" in st.secrets
 except Exception:  # no secrets.toml at all (local run / first deploy)
     has_secrets = False
-modes = (["Google Sheets"] if has_secrets else []) + ["Demo data", "Upload files"]
-source = st.sidebar.radio("Data source", modes, index=0)
 if st.sidebar.button("🔄 Refresh data"):
     st.cache_data.clear()
     st.rerun()
 
-raw = None
-if source == "Google Sheets":
-    try:
-        raw = load_gsheets(dict(st.secrets["gcp_service_account"]), dict(st.secrets["sheets"]), dict(st.secrets.get("tabs", {})))
-    except Exception as e:  # noqa: BLE001
-        st.error(f"Could not read Google Sheets: {e}")
-        st.stop()
-elif source == "Upload files":
-    files = st.sidebar.file_uploader("Excel / CSV (sheet or file names: Client_Master, Finished_Goods, FR1, Sales_Data, Order_List)",
-                                     type=["xlsx", "xls", "csv"], accept_multiple_files=True)
-    if files:
-        raw = from_uploads(files)
-    missing = [v for k, v in etl.RAW_NAMES.items() if not raw or k not in raw]
-    if not raw or missing:
-        st.info("Upload the files to start. Still missing: " + (", ".join(missing) if raw else ", ".join(etl.RAW_NAMES.values())))
-        st.stop()
-else:
-    raw = load_demo()
-    raw = {k: v.replace("", np.nan) for k, v in raw.items()}
-    st.sidebar.warning("Showing synthetic demo data")
+if not has_secrets:
+    st.error("Google Sheets credentials not found. Add [gcp_service_account] and [sheets] in the app's Settings → Secrets.")
+    st.stop()
+try:
+    raw = load_gsheets(dict(st.secrets["gcp_service_account"]), dict(st.secrets["sheets"]), dict(st.secrets.get("tabs", {})))
+except Exception as e:  # noqa: BLE001
+    st.error(f"Could not read Google Sheets: {e}")
+    st.stop()
 
 st.sidebar.markdown("---")
-CP_OPTS = {"Cost per piece": "unit", "Cost per outer box": "box", "Total cost of the line": "line"}
-cp_basis = st.sidebar.radio("Order_List column V (CP / CV) is", list(CP_OPTS), index=0,
-                            help="Gross profit = net sales value - cost. Column V holds cost per piece (confirmed).")
 asof = pd.Timestamp(st.sidebar.date_input("As-of date", value=pd.Timestamp.today().normalize()))
 
-D = build_cached(raw, CP_OPTS[cp_basis])
+D = build_cached(raw, "unit")  # Order_List column V = cost per piece
 L_all, PO_all = D["lines"], D["po"]
 
 # ------------------------------------------------------------------ sidebar: filters
