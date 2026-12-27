@@ -13,6 +13,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+import analytics as an
 import etl
 
 st.set_page_config(page_title="Order-to-Cash Dashboard", page_icon="📊", layout="wide")
@@ -71,7 +72,10 @@ def table(df, height=380, **kw):
     df = df.copy()
     num_cols = df.select_dtypes("number").columns
     df[num_cols] = df[num_cols].round(2)
-    st.dataframe(df, width="stretch", height=height, hide_index=True, **kw)
+    # dates without a time part are shown as dates only
+    dates = {k: st.column_config.DateColumn(format="DD MMM YYYY") for k in df.select_dtypes("datetime").columns
+             if (df[k].dropna() == df[k].dropna().dt.normalize()).all()}
+    st.dataframe(df, width="stretch", height=height, hide_index=True, column_config=dates, **kw)
 
 
 def barh(df, x, y, title, top=15, color=BLUE, h=None):
@@ -109,6 +113,20 @@ def load_gsheets(sa_info: dict, sheets: dict, tabs: dict) -> dict:
         ws = books[book_key].worksheet(tabs.get(table_key, DEFAULT_TABS[table_key]))
         raw[table_key] = etl.frame_from_values(ws.get_all_values())
     return raw
+
+
+@st.cache_data(ttl=600, show_spinner="Reading vendor bills ...")
+def load_bills(sa_info: dict, ref: str, tab: str) -> pd.DataFrame:
+    import gspread
+
+    gc = gspread.service_account_from_dict(sa_info)
+    book = gc.open_by_url(ref) if str(ref).startswith("http") else gc.open_by_key(ref)
+    return etl.frame_from_values(book.worksheet(tab).get_all_values())
+
+
+@st.cache_data(show_spinner="Comparing every combination ...")
+def scan_cached(d, dims, metric, per, depth, min_share):
+    return an.scan_combinations(d, list(dims), metric, per, depth, min_share)
 
 
 @st.cache_data(show_spinner="Building reports ...")
@@ -170,9 +188,23 @@ for col, sel in [("brand", f_brand), ("state", f_state), ("zone", f_zone), ("sal
     if sel:
         PO = PO[PO[col].isin(sel)]
 L = L_all[L_all["po_no"].isin(PO["po_no"])]
-PO = PO.copy()
-PO["overdue_open"] = PO["dispatch_date"].isna() & (PO["planned_dispatch"].dt.normalize() < asof)
-PO.loc[PO["overdue_open"], "on_time"] = 0.0  # past planned date and still not dispatched = late
+
+
+def mark_overdue(p):
+    p = p.copy()
+    p["overdue_open"] = p["dispatch_date"].isna() & (p["planned_dispatch"].dt.normalize() < asof)
+    p.loc[p["overdue_open"], "on_time"] = 0.0  # past planned date and still not dispatched = late
+    return p
+
+
+PO = mark_overdue(PO)
+# same filters but ALL dates: period comparisons need history from outside the chosen date range
+PO_h = PO_all
+for col, sel in [("brand", f_brand), ("state", f_state), ("zone", f_zone), ("salesman", f_sales),
+                 ("delivery_partner", f_partner), ("status", f_status), ("party", f_party)]:
+    if sel:
+        PO_h = PO_h[PO_h[col].isin(sel)]
+PO_h = mark_overdue(PO_h)
 if PO.empty:
     st.warning("No orders match the filters.")
     st.stop()
@@ -180,8 +212,11 @@ if PO.empty:
 st.title("Order-to-Cash Dashboard")
 st.caption(f"{len(PO):,} POs · {len(L):,} item lines · PO dates {PO['po_date'].min():%d %b %Y} – {PO['po_date'].max():%d %b %Y} · as of {asof:%d %b %Y}")
 
-tabs = st.tabs(["Overview", "Sales & Orders", "Pending & Fulfilment", "Lead time & On-time", "Packing & Dispatch",
-                "Logistics", "Products", "Inventory", "Gross Profit", "Clients", "Data quality", "Column mapping & Export"])
+OLD_TABS = ["Overview", "Sales & Orders", "Pending & Fulfilment", "Lead time & On-time", "Packing & Dispatch",
+            "Logistics", "Products", "Inventory", "Gross Profit", "Clients", "Data quality", "Column mapping & Export"]
+SHOWN = ["Overview", "Problems & Wins", "Sales Drop"] + OLD_TABS[1:9] + ["Vendor Payments"] + OLD_TABS[9:]
+T = dict(zip(SHOWN, st.tabs(SHOWN)))
+tabs = [T[n] for n in OLD_TABS]
 
 # ====================================================================== 1 OVERVIEW
 with tabs[0]:
@@ -572,6 +607,305 @@ with tabs[9]:
     with st.expander("Clients in master that never ordered"):
         table(never[["client_code", "party", "city", "state", "zone", "status", "sales_manager"]], 300)
 
+# ====================================================================== SALES DROP
+DROP = an.prepare_lines(L_all[L_all["po_no"].isin(PO_h["po_no"])], PO_h)
+anchor = min(asof, PO_all["po_date"].max().normalize())  # if the sheet stops earlier than the as-of date, compare from there
+
+with T["Sales Drop"]:
+    c1, c2 = st.columns([2, 1])
+    mode = c1.selectbox("Compare", an.PERIOD_MODES, key="sd_mode")
+    metric = c2.selectbox("Measure", list(an.DROP_METRICS), key="sd_metric")
+    per = an.periods(mode, anchor)
+    if mode == "Custom dates":
+        c1, c2 = st.columns(2)
+        r1 = c1.date_input("Current period", value=(per[0].date(), per[1].date()), key="sd_cur")
+        r2 = c2.date_input("Compare with", value=(per[2].date(), per[3].date()), key="sd_base")
+        if len(r1) == 2 and len(r2) == 2:
+            per = tuple(pd.Timestamp(x) for x in (*r1, *r2))
+    val, dcol = an.DROP_METRICS[metric]
+    money = "qty" not in metric
+    fmt = inr if money else num
+    st.caption(f"**{per[0]:%d %b %Y} – {per[1]:%d %b %Y}** against **{per[2]:%d %b %Y} – {per[3]:%d %b %Y}**. "
+               "The sidebar PO date range does not apply here; the other sidebar filters do.")
+    if per[2] < DROP[dcol].min().normalize():
+        st.warning(f"Data starts on {DROP[dcol].min():%d %b %Y}, so the comparison period is not fully covered and the change is not reliable.")
+    if (per[1] - per[0]) != (per[3] - per[2]):
+        st.info(f"The periods differ in length ({(per[1] - per[0]).days + 1} and {(per[3] - per[2]).days + 1} days).")
+    moves = an.client_moves(DROP, metric, per)
+    vb, vc = moves["base"].sum(), moves["current"].sum()
+    fall = moves[moves["change"] < 0]
+    c = st.columns(4)
+    c[0].metric(metric, fmt(vc), pct(safe_div(vc - vb, vb) * 100) if vb else None)
+    c[1].metric("Comparison period", fmt(vb))
+    c[2].metric("Lost from falling clients", fmt(-fall["change"].sum()), f"{len(fall)} clients", delta_color="off")
+    c[3].metric("Gained from other clients", fmt(moves.loc[moves["change"] > 0, "change"].sum()), f"{(moves['change'] > 0).sum()} clients", delta_color="off")
+
+    a, b = st.columns(2)
+    with a:
+        order = ["Lost (no orders now)", "Reduced", "Grown / same", "Returned", "New"]
+        mg = moves.groupby("move").agg(change=("change", "sum"), clients=("party", "count")).reindex(order).fillna(0)
+        fig = go.Figure(go.Waterfall(
+            x=["Before", "Lost", "Reduced", "Grown", "Returned", "New", "Now"], y=[vb, *mg["change"], vc],
+            measure=["absolute"] + ["relative"] * 5 + ["total"], text=[fmt(vb), *[fmt(v) for v in mg["change"]], fmt(vc)],
+            increasing=dict(marker_color=TEAL), decreasing=dict(marker_color=RED), totals=dict(marker_color=BLUE)))
+        fig.update_layout(title="Which clients moved the total", showlegend=False)
+        show(fig, 400)
+    with b:
+        dr = an.drivers(DROP, per)
+        if len(dr):
+            fig = go.Figure(go.Bar(x=dr["effect"], y=dr["driver"], orientation="h", text=[inr(v) for v in dr["effect"]],
+                                   marker_color=[TEAL if v >= 0 else RED for v in dr["effect"]]))
+            fig.update_layout(title="Why order value changed (adds up to the total change)")
+            fig.update_yaxes(autorange="reversed")
+            show(fig, 330)
+            st.caption(" · ".join(f"{r.driver}: {r.base:,.2f} → {r.current:,.2f}" for r in dr.itertuples()))
+        else:
+            st.info("One of the periods has no orders, so the change cannot be split into drivers.")
+
+    st.markdown("#### Every combination")
+    names = list(an.DROP_DIMS)
+    c1, c2, c3 = st.columns([4, 1, 1])
+    pick = c1.multiselect("Dimensions to combine", names, default=["Party", "Brand", "Category", "Item", "State", "City", "Salesman"], key="sd_dims")
+    depth = c2.selectbox("Combine up to", [1, 2, 3], index=1, format_func=lambda n: f"{n}-way", key="sd_depth")
+    msh = c3.number_input("Ignore under (% of total)", 0.0, 10.0, 0.5, 0.1, key="sd_min")
+    combos = scan_cached(DROP[["party", *[x for x in an.DROP_DIMS.values() if x != "party"], val, dcol]],
+                         tuple(an.DROP_DIMS[n] for n in names if n in pick), metric, per, depth, msh)
+    f1, f2 = st.columns([1, 3])
+    side = f1.radio("Show", ["Falls", "Gains"], horizontal=True, key="sd_side")
+    cset = f2.multiselect("Only these combinations (blank = all)", sorted(combos["combination"].unique()), key="sd_combo")
+    cv = combos[combos["combination"].isin(cset)] if cset else combos
+    cv = cv[cv["change"] < 0] if side == "Falls" else cv[cv["change"] > 0].sort_values("change", ascending=False)
+    if cv.empty:
+        st.info("Nothing to show for this choice.")
+    else:
+        top = cv.head(15).assign(label=lambda x: x["segment"].str.slice(0, 60) + "  (" + x["combination"] + ")", size=lambda x: x["change"].abs())
+        fig = px.bar(top.iloc[::-1], x="size", y="label", orientation="h", color_discrete_sequence=[RED if side == "Falls" else TEAL],
+                     title=f"Largest {side.lower()} across {cv['combination'].nunique()} combinations", labels={"size": metric + " change"})
+        fig.update_yaxes(title=None)
+        show(fig, 480)
+        table(cv.head(1000), 380)
+        download(cv, "sales_drop_combinations", "dl_sd_combo")
+    st.caption("Combinations that repeat the same numbers as a simpler one are left out. Rows overlap (a party also sits inside its state), so do not add them up. "
+               "Share of gross drop = this fall ÷ the total lost by all falling clients.")
+
+    st.markdown("#### Where two dimensions meet")
+    c1, c2 = st.columns(2)
+    ra = c1.selectbox("Rows", names, index=names.index("State"), key="sd_r")
+    cb = c2.selectbox("Columns", [n for n in names if n != ra], key="sd_c", index=[n for n in names if n != ra].index("Category") if ra != "Category" else 0)
+    g = an.compare(DROP, [an.DROP_DIMS[ra], an.DROP_DIMS[cb]], metric, per)
+    if len(g):
+        hm = g.pivot_table(index=an.DROP_DIMS[ra], columns=an.DROP_DIMS[cb], values="change", aggfunc="sum", fill_value=0)
+        hm = hm.loc[hm.abs().sum(axis=1).nlargest(20).index, hm.abs().sum().nlargest(15).index]
+        fig = px.imshow(hm, aspect="auto", color_continuous_scale=["#dc2626", "#f8fafc", "#0d9488"], color_continuous_midpoint=0,
+                        title=f"Change in {metric.lower()}: {ra.lower()} × {cb.lower()} (largest 20 × 15)")
+        fig.update_layout(coloraxis_colorbar_title="Change")
+        show(fig, max(320, 26 * len(hm) + 120))
+
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Falling month after month**")
+        sb = st.selectbox("By", names, key="sd_streak")
+        fs = an.falling_streaks(DROP, an.DROP_DIMS[sb], metric, anchor)
+        table(fs, 320)
+        download(fs, "falling_streaks", "dl_sd_streak")
+        st.caption("Two or more full months of decline in a row, up to last month.")
+    with b:
+        st.markdown("**Regular clients gone quiet**")
+        fac = st.slider("Silent for at least … × their usual gap", 1.5, 5.0, 2.0, 0.5, key="sd_fac")
+        sil = an.silent_clients(PO_h, asof, fac)
+        table(sil, 320)
+        download(sil, "silent_clients", "dl_sd_silent")
+        st.caption("Early warning: compares each client with their own ordering rhythm, not one fixed number of days.")
+    st.markdown("**Did poor service come before the fall?**")
+    table(an.service_vs_drop(PO_h, moves, per), 150)
+    st.caption("Service each group received in the comparison period. A clearly worse line for lost or reduced clients is a lead to check, not proof.")
+    with st.expander("Client-wise movement"):
+        table(moves, 380)
+        download(moves, "client_movement", "dl_sd_moves")
+
+# ====================================================================== VENDOR PAYMENTS
+BILLS, V_FIND = None, []
+with T["Vendor Payments"]:
+    ref, bill_raw = dict(st.secrets["sheets"]).get("purchase_bills"), None
+    if ref:
+        try:
+            bill_raw = load_bills(dict(st.secrets["gcp_service_account"]), ref, dict(st.secrets.get("tabs", {})).get("bill_details", "Bill_Details"))
+        except Exception as e:  # noqa: BLE001 - the rest of the dashboard must keep working
+            st.error(f"Could not read the vendor bill sheet: {type(e).__name__} {e}. Share it with the service account as Viewer and check the link and tab name.")
+    else:
+        st.info("To load bills automatically, add `purchase_bills = \"<Purchase_Bill_Details link>\"` under [sheets] in Secrets and share that file with the "
+                "service account. Until then, upload a copy below.")
+    if bill_raw is None:
+        up = st.file_uploader("Bill_Details sheet (CSV or Excel)", type=["csv", "xlsx"], key="vp_up")
+        if up is not None:
+            if up.name.lower().endswith("csv"):
+                x = pd.read_csv(up, dtype=str, keep_default_na=False)
+            else:
+                xl = pd.ExcelFile(up)
+                x = xl.parse("Bill_Details" if "Bill_Details" in xl.sheet_names else 0, dtype=object)
+                # real Excel dates -> d/m/Y text, the format the live sheet uses
+                x = x.map(lambda v: "" if pd.isna(v) else v.strftime("%d/%m/%Y %H:%M:%S") if hasattr(v, "strftime") else str(v))
+            bill_raw = etl.frame_from_values([list(x.columns), *x.values.tolist()])
+
+    if bill_raw is not None and len(bill_raw):
+        with st.expander("Rules used (change if needed)"):
+            c = st.columns(4)
+            due_from = {"Bill date": "bill_date", "Delivery date": "delivery_date"}[c[0].selectbox("Credit days count from", ["Bill date", "Delivery date"], key="vp_from")]
+            defd = c[1].number_input("Credit days when blank", 0, 180, 45, key="vp_def")
+            tol = c[2].number_input("Treat as paid if balance is under (% of bill)", 0.0, 10.0, 2.0, 0.5, key="vp_tol", help="Covers TDS and round-off")
+            gst = c[3].number_input("GST % for the bill vs PO check", 0.0, 40.0, 18.0, 1.0, key="vp_gst")
+            st.caption("One bill = vendor + bill no + financial year, even if it covers several POs. Balance = Bill Amount − Paid Amount. "
+                       "Payment Status is not relied on, because paid rows still show \"To_Pay\". Freight and loading are taken as already inside Bill Amount.")
+        BILLS = an.build_bills(bill_raw, asof, int(defd), due_from, tol, gst)
+        B_all = BILLS["bills"]
+        c = st.columns([1, 1, 1])
+        f_co = c[0].multiselect("Sister concern", sorted(B_all["company"].unique()), key="vp_co")
+        f_ve = c[1].multiselect("Vendor", sorted(B_all["vendor"].unique()), key="vp_ve")
+        bmin, bmax = B_all["bill_date"].min(), B_all["bill_date"].max()
+        since = c[2].date_input("Ignore bills dated before", value=bmin.date(), min_value=bmin.date(), max_value=bmax.date(), key="vp_since",
+                                help="Use this if payments were not recorded in the sheet in earlier months")
+        B = B_all[B_all["bill_date"].isna() | (B_all["bill_date"] >= pd.Timestamp(since))]
+        B = B[B["company"].isin(f_co)] if f_co else B
+        B = B[B["vendor"].isin(f_ve)] if f_ve else B
+        ck = {k: (v[v["vendor"].isin(B["vendor"])] if "vendor" in v else v) for k, v in BILLS["checks"].items()}
+        O = B[B["balance"] > 0]
+        inv_w = PO_h.loc[(PO_h["invoice_date"] > asof - pd.Timedelta(days=90)) & (PO_h["invoice_date"] < asof + pd.Timedelta(days=1)), "invoice_amount"].sum() / 90 * 7
+        V_FIND = an.vendor_findings({"bills": B, "checks": ck}, asof, inv_w)
+
+        due = lambda x, y: O.loc[(O["due_date"] >= asof + pd.Timedelta(days=x)) & (O["due_date"] <= asof + pd.Timedelta(days=y)), "balance"].sum()  # noqa: E731
+        od = O[O["days_overdue"] > 0]
+        c = st.columns(5)
+        c[0].metric("Total to pay", inr(O["balance"].sum()), f"{an.count_of(len(O), 'bill')}, {an.count_of(O['vendor'].nunique(), 'vendor')}", delta_color="off")
+        c[1].metric("Overdue", inr(od["balance"].sum()), an.count_of(len(od), "bill"), delta_color="off")
+        c[2].metric("Due in 7 days", inr(due(0, 7)))
+        c[3].metric("Due in day 8–30", inr(due(8, 30)))
+        c[4].metric("Due in day 31–60", inr(due(31, 60)))
+        pdb = B[B["days_to_pay"].notna()]
+        c = st.columns(5)
+        c[0].metric("Billed, last 30 days", inr(B.loc[(B["bill_date"] > asof - pd.Timedelta(days=30)) & (B["bill_date"] < asof + pd.Timedelta(days=1)), "bill_amount"].sum()))
+        c[1].metric("Paid, last 30 days", inr(B.loc[(B["paid_date"] > asof - pd.Timedelta(days=30)) & (B["paid_date"] < asof + pd.Timedelta(days=1)), "paid_amount"].sum()))
+        c[2].metric("Average credit given to us", f"{np.average(B['due_days'], weights=B['bill_amount']):.0f} days" if B["bill_amount"].sum() > 0 else "–")
+        c[3].metric("Average days we take to pay", f"{np.average(pdb['days_to_pay'], weights=pdb['bill_amount']):.0f} days" if len(pdb) else "–")
+        c[4].metric("Paid on time", pct((pdb["paid_late_by"] <= 0).mean() * 100, 0) if len(pdb) else "–", an.count_of(len(pdb), "paid bill"), delta_color="off")
+        if (od["days_overdue"] > 180).any():
+            st.warning(f"{inr(od.loc[od['days_overdue'] > 180, 'balance'].sum())} is shown as unpaid for more than 180 days past due. If those bills were paid but not recorded, "
+                       "set \"Ignore bills dated before\" to the date from which payments are recorded.")
+
+        st.markdown("#### How much to pay, and when")
+        c1, c2, c3 = st.columns([2, 2, 2])
+        freq = c1.radio("Period", an.FREQS, index=1, horizontal=True, key="vp_freq")
+        hz = c2.slider("Look ahead (days)", 14, 180, 90, 1, key="vp_hz")
+        exp = c3.toggle("Add estimate for bills not yet received", value=True, key="vp_exp",
+                        help="Repeats the last 90 days of billing at the same rate and credit terms. Without it, later periods look too small.")
+        sch = an.payment_schedule(B, asof, freq, hz)
+        fig = go.Figure()
+        for nm, colr, part in [("Overdue", RED, sch.iloc[:1]), ("Bills in hand", BLUE, sch.iloc[1:-1]), (f"Due after {hz} days", GREY, sch.iloc[-1:])]:
+            fig.add_bar(x=part["period"], y=part["to_pay"], name=nm, marker_color=colr,
+                        text=[inr(v) if v else "" for v in part["to_pay"]] if len(sch) < 32 else None)
+        if exp:
+            fig.add_bar(x=sch["period"], y=sch["expected_new"], name="Estimate: bills not yet received", marker_color="#bfdbfe")
+        fig.update_layout(barmode="stack", title=f"Payments by {freq.lower()}")
+        fig.update_xaxes(type="category", categoryorder="array", categoryarray=list(sch["period"]))
+        fig = style(fig, 460).update_layout(legend=dict(orientation="h", y=1.08, x=0), margin=dict(t=80))
+        st.plotly_chart(fig, width="stretch")
+        table(sch if exp else sch.drop(columns="expected_new"), 320)
+        download(sch, "vendor_payment_schedule", "dl_vp_sch")
+        by = st.radio("Break down by", ["Vendor", "Sister concern"], horizontal=True, key="vp_by")
+        pm = an.period_matrix(B, asof, freq, hz, "vendor" if by == "Vendor" else "company")
+        table(pm, 380)
+        download(pm, "vendor_by_period", "dl_vp_mat")
+
+        st.markdown("#### Payment planner")
+        c1, c2, c3 = st.columns(3)
+        cash = c1.number_input("Cash available (₹)", 0, None, int(np.ceil((od["balance"].sum() + due(0, 7)) / 1000) * 1000), 10_000, key="vp_cash")
+        wi = c2.slider("Include bills due within (days)", 0, 60, 7, key="vp_within")
+        rule = c3.selectbox("Pay in this order", ["Oldest due first", "Bills older than 45 days first", "Smallest bills first (clears most bills)"], key="vp_rule")
+        plan = an.plan_payments(B, asof, cash, wi, rule)
+        pay = plan[plan["decision"] == "Pay now"]
+        c = st.columns(4)
+        c[0].metric("Pay now", inr(pay["balance"].sum()), an.count_of(len(pay), "bill"), delta_color="off")
+        c[1].metric("Hold", inr(plan["balance"].sum() - pay["balance"].sum()), an.count_of(len(plan) - len(pay), "bill"), delta_color="off")
+        c[2].metric("Cash left", inr(cash - pay["balance"].sum()))
+        c[3].metric("Cash needed to clear all", inr(plan["balance"].sum()))
+        table(plan, 320)
+        download(plan, "payment_plan", "dl_vp_plan")
+
+        st.markdown("#### Insights")
+        a, b = st.columns(2)
+        with a:
+            ag = an.overdue_ageing(B)
+            show(px.bar(ag, x="bucket", y="amount", text="bills", title="Overdue by days late (label = bills)", color_discrete_sequence=[RED]))
+        with b:
+            vs = an.vendor_summary(B, asof)
+            barh(vs[vs["balance"] > 0], "balance", "vendor", "Largest balances by vendor", 12, BLUE)
+        a, b = st.columns(2)
+        with a:
+            x = B[(B["bill_amount"] > 0) & B["bill_date"].notna()]
+            bm = x.assign(month=x["bill_date"].dt.to_period("M").dt.to_timestamp()).groupby(["month", "company"], as_index=False)["bill_amount"].sum()
+            show(px.bar(bm, x="month", y="bill_amount", color="company", title="Purchase bills by month and sister concern", color_discrete_sequence=PALETTE))
+        with b:
+            im = PO_h[PO_h["invoice_date"].notna()].assign(month=lambda t: t["invoice_date"].dt.to_period("M").dt.to_timestamp()).groupby("month")["invoice_amount"].sum()
+            pmn = bm.groupby("month")["bill_amount"].sum()
+            ix = pmn.index.union(im.index[im.index >= pmn.index.min()]) if len(pmn) else im.index
+            fig = go.Figure()
+            fig.add_bar(x=ix, y=im.reindex(ix).fillna(0), name="Invoiced to clients", marker_color=TEAL)
+            fig.add_bar(x=ix, y=pmn.reindex(ix).fillna(0), name="Billed by vendors", marker_color=AMBER)
+            fig.update_layout(title="Client invoices vs vendor bills by month", barmode="group")
+            show(fig)
+        st.markdown("**Vendor scorecard**")
+        table(vs, 340)
+        download(vs, "vendor_scorecard", "dl_vp_score")
+        st.markdown("**Longer credit: what it is worth**")
+        tgt = st.slider("Ask vendors for (days)", 30, 120, 60, 5, key="vp_tgt")
+        cg = an.credit_term_gain(vs, tgt)
+        st.caption(f"Moving every vendor below {tgt} days up to {tgt} would free about {inr(cg['cash_freed'].sum())} of working capital. Start with the top five "
+                   f"({inr(cg['cash_freed'].head(5).sum())}). Registered micro and small vendors cannot be stretched past 45 days.")
+        table(cg.head(25), 260)
+        st.markdown("**Bill checks before paying**")
+        for k, v in ck.items():
+            if len(v):
+                with st.expander(f"{k}  ({len(v)})"):
+                    table(v, 260)
+                    download(v, "bill_check_" + str(list(ck).index(k)), "dl_vp_ck" + str(list(ck).index(k)))
+        with st.expander("All bills"):
+            table(B, 400)
+            download(B, "vendor_bills", "dl_vp_all")
+        with st.expander("Payment Status values found in the sheet"):
+            table(BILLS["status_values"], 200)
+
+# ====================================================================== PROBLEMS & WINS
+with T["Problems & Wins"]:
+    c1, c2 = st.columns([2, 1])
+    pm_ = c1.selectbox("Period for trends", [m for m in an.PERIOD_MODES if m != "Custom dates"], index=1, key="pw_mode")
+    pper = an.periods(pm_, anchor)
+    FIND = an.sales_findings(DROP, PO_h, PO, DROP[DROP["po_no"].isin(PO["po_no"])], etl.inventory_view(D["fg"], L_all, asof, *st.session_state.get("inv_params", (2.0, 90))),
+                             pper, asof) + V_FIND
+    areas = c2.multiselect("Area", sorted({f["area"] for f in FIND}), key="pw_area")
+    FIND = [f for f in FIND if not areas or f["area"] in areas]
+    if pper[2] < DROP["po_date"].min().normalize():
+        st.warning("The comparison period starts before the data does, so growth is overstated. Choose a shorter period.")
+    if BILLS is None:
+        st.caption("Vendor findings appear once the bill sheet is connected in the Vendor Payments tab.")
+    st.caption("Trends use the period chosen here. Stock, margin and pending figures use the sidebar date range. Values overlap, so do not add them up.")
+    for kind, head, colr in [("Problem", "Problems, largest first", RED), ("Win", "Wins to repeat", TEAL)]:
+        fs_ = sorted([f for f in FIND if f["kind"] == kind], key=lambda f: -np.nan_to_num(f["impact"]))
+        st.markdown(f"### {head} ({len(fs_)})")
+        if not fs_:
+            st.caption("None found for this choice.")
+            continue
+        fd = pd.DataFrame([{k: v for k, v in f.items() if k not in ("detail", "kind")} for f in fs_])
+        if fd["impact"].notna().any():
+            barh(fd[fd["impact"].notna()], "impact", "title", "Value involved (₹)", 15, colr)
+        for i, f in enumerate(fs_):
+            tag = "" if pd.isna(f["impact"]) else f" · {inr(f['impact'])}"
+            with st.expander(f"**{f['title']}**  ·  {f['area']}{tag}", expanded=i < 3):
+                st.markdown(f"{f['evidence']}\n\n**Do this:** {f['action']}")
+                st.caption(f"How it is worked out: {f['logic']}")
+                if f["detail"] is not None and len(f["detail"]):
+                    table(f["detail"], min(300, 38 * len(f["detail"]) + 40))
+                    download(f["detail"], f"{kind}_{i + 1}", f"dl_pw_{kind}_{i}")
+        download(fd, f"{kind.lower()}s", f"dl_pw_{kind}")
+
 # ====================================================================== 11 DATA QUALITY
 with tabs[10]:
     st.caption("Reconciliation checks across the five tables. Fix the source sheets, then press Refresh data.")
@@ -586,7 +920,7 @@ with tabs[10]:
 # ====================================================================== 12 MAPPING & EXPORT
 with tabs[11]:
     st.markdown("**Which sheet column feeds each field** — anything marked *position* or *missing* needs a look.")
-    mp = D["mapping"]
+    mp = D["mapping"] if BILLS is None else pd.concat([D["mapping"], BILLS["mapping"]], ignore_index=True)
     bad = mp[mp["Matched by"].isin(["missing"]) | mp["Matched by"].str.startswith("position")]
     if len(bad):
         st.warning(f"{len(bad)} fields were found by column position or not found at all.")
@@ -600,6 +934,9 @@ with tabs[11]:
             PO.drop(columns=["party_key"], errors="ignore").to_excel(xw, "PO_level", index=False)
             L.to_excel(xw, "Order_lines", index=False)
             etl.inventory_view(D["fg"], L_all, asof, *st.session_state.get("inv_params", (2.0, 90))).to_excel(xw, "Inventory", index=False)
+            if BILLS is not None:
+                BILLS["bills"].to_excel(xw, sheet_name="Vendor_bills", index=False)
+                an.payment_schedule(BILLS["bills"], asof, "Week", 90).to_excel(xw, sheet_name="Vendor_payment_schedule", index=False)
             for k, v in D["dq"].items():
                 if len(v):
                     v.to_excel(xw, k[:28].replace("/", "-").replace(">", "gt"), index=False)
